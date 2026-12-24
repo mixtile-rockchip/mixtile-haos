@@ -1,4 +1,5 @@
 name: "Run command in Mixtile HAOS build container"
+description: "Run a build command with the workspace, cache and output mounted in the HAOS builder"
 inputs:
   image:
     description: "Builder image to use"

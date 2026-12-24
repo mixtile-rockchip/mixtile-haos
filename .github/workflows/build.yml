@@ -45,7 +45,7 @@ jobs:
       - name: Checkout control repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -75,8 +75,8 @@ jobs:
             exit 1
           fi
 
-          if [[ ! "${haos_version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-            echo "Only stable HAOS release tags are supported. Ref resolved to ${haos_version}." >&2
+          if [[ ! "${haos_version}" =~ ^[0-9]+\.[0-9]+(\.rc[0-9]+)?$ ]]; then
+            echo "Expected a stable or RC HAOS tag, got ${haos_version}." >&2
             exit 1
           fi
 
@@ -109,9 +109,8 @@ jobs:
             exit 1
           fi
 
-          expected_pattern="^${HAOS_VERSION}$"
-          if [[ ! "${RELEASE_TAG}" =~ ${expected_pattern} ]]; then
-            echo "release_tag must match ${expected_pattern}." >&2
+          if [[ ! "${HAOS_VERSION}" =~ ^[0-9]+\.[0-9]+$ || "${RELEASE_TAG}" != "${HAOS_VERSION}" ]]; then
+            echo "Publishing requires an exact stable HAOS tag. RC builds are for validation only." >&2
             exit 1
           fi
 
@@ -143,7 +142,7 @@ jobs:
         with:
           context: ./source/haos
           file: ./source/haos/Dockerfile
-          tags: ghcr.io/${{ github.repository_owner }}/mixtile-haos-builder
+          tags: ghcr.io/${{ github.repository_owner }}/mixtile-haos-builder:${{ steps.source.outputs.haos_version }}
           cache-from: ghcr.io/${{ github.repository_owner }}/mixtile-haos-builder:cache-${{ steps.source.outputs.haos_major }}
           cache-to: ghcr.io/${{ github.repository_owner }}/mixtile-haos-builder:cache-${{ steps.source.outputs.haos_major }}
           push: true
@@ -157,12 +156,7 @@ jobs:
       contents: write
       packages: read
     env:
-      BUILD_CONFIG_COMMAND: >-
-        make -C /build/source/haos/buildroot
-        O=/build/output
-        BR2_EXTERNAL=/build/source/haos/buildroot-external:/build/source/external
-        mixtile_edge2_defconfig
-      BUILD_COMMAND: >-
+      LEGACY_MAKE: >-
         make -C /build/source/haos/buildroot
         O=/build/output
         BR2_EXTERNAL=/build/source/haos/buildroot-external:/build/source/external
@@ -170,14 +164,14 @@ jobs:
       - name: Checkout control repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout build source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.prepare.outputs.source_ref }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
           path: source
           persist-credentials: false
@@ -192,10 +186,9 @@ jobs:
           sudo rm -rf /usr/local/lib/android/sdk/ndk
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo mkdir -p /mnt/cache /mnt/output
-          if [[ -e "${GITHUB_WORKSPACE}/output" && ! -L "${GITHUB_WORKSPACE}/output" ]]; then
-            rm -rf "${GITHUB_WORKSPACE}/output"
-          fi
-          sudo ln -sfn /mnt/output "${GITHUB_WORKSPACE}/output"
+          # Buildroot resolves symlinks. Keep the in-container path at /build/output.
+          mkdir "${GITHUB_WORKSPACE}/output"
+          sudo mount --bind /mnt/output "${GITHUB_WORKSPACE}/output"
           workspace_owner="$(stat -c '%U:%G' "${GITHUB_WORKSPACE}")"
           sudo chown -R "${workspace_owner}" /mnt/cache /mnt/output
           df -h
@@ -216,17 +209,40 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate build config
+      - name: Build image using HAOS downstream target
+        if: ${{ fromJSON(needs.prepare.outputs.haos_major) >= 19 }}
         uses: ./.github/actions/haos-builder-command
         with:
           image: ${{ needs.prepare.outputs.build_container_image }}
-          command: ${{ env.BUILD_CONFIG_COMMAND }}
+          command: >-
+            make -C /build/source/haos O=/build/output
+            BR2_EXTERNAL_EXTRA=/build/source/external mixtile_edge2
 
-      - name: Build image
+      - name: Generate build config for HAOS before 19
+        if: ${{ fromJSON(needs.prepare.outputs.haos_major) < 19 }}
         uses: ./.github/actions/haos-builder-command
         with:
           image: ${{ needs.prepare.outputs.build_container_image }}
-          command: ${{ env.BUILD_COMMAND }}
+          command: ${{ env.LEGACY_MAKE }} mixtile_edge2_defconfig
+
+      - name: Build image for HAOS before 19
+        if: ${{ fromJSON(needs.prepare.outputs.haos_major) < 19 }}
+        uses: ./.github/actions/haos-builder-command
+        with:
+          image: ${{ needs.prepare.outputs.build_container_image }}
+          command: ${{ env.LEGACY_MAKE }}
+
+      - name: Check validation images and calculate digests
+        if: ${{ needs.prepare.outputs.publish_build != 'true' }}
+        working-directory: output/images
+        env:
+          HAOS_VERSION: ${{ needs.prepare.outputs.haos_version }}
+        run: |
+          base="haos_mixtile-edge2-${HAOS_VERSION}"
+          test -s "${base}.img.xz"
+          test -s "${base}.raucb"
+          xz -t "${base}.img.xz"
+          sha256sum "${base}.img.xz" "${base}.raucb" > SHA256SUMS
 
       - name: Print cache stats
         if: ${{ success() }}
@@ -243,7 +259,7 @@ jobs:
           fi
 
       - name: "Save cache: object files"
-        if: ${{ success() }}
+        if: ${{ !cancelled() }}
         uses: actions/cache/save@8b402f58fbc84540c8b491a91e594a4576fec3d7 # v5.0.2
         with:
           path: /mnt/cache/cc
@@ -281,7 +297,7 @@ jobs:
           {
             echo "# Mixtile Edge 2 build summary"
             echo ""
-            echo "- Control branch: \`main\`"
+            echo "- Workflow commit: \`${GITHUB_SHA}\`"
             echo "- Source ref: \`${SOURCE_REF}\`"
             echo "- Source SHA: \`${SOURCE_SHA}\`"
             echo "- HAOS version: \`${HAOS_VERSION}\`"
@@ -311,6 +327,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: mixtile-edge2-images-${{ needs.prepare.outputs.haos_version }}
+          if-no-files-found: error
+          compression-level: 0
           path: |
             output/images/*.img.xz
             output/images/*.raucb
+            output/images/SHA256SUMS

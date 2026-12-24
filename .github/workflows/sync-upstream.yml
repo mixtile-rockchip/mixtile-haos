@@ -65,6 +65,11 @@ jobs:
             exit 1
           fi
 
+          if [[ "${current_tag%%.*}" != "${target_tag%%.*}" ]]; then
+            echo "Validate HAOS ${target_tag} on a port branch before changing the major version on main." >&2
+            exit 1
+          fi
+
           should_sync="false"
           if [[ "${FORCE}" == "true" || "${current_tag}" != "${target_tag}" ]]; then
             should_sync="true"
